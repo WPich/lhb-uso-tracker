@@ -213,6 +213,15 @@
 </style>
 </head>
 <body>
+<div id="authGate" style="position:fixed; inset:0; z-index:9999; background:var(--navy-deep); display:flex; align-items:center; justify-content:center; padding:16px;">
+  <div style="background:var(--card); border-radius:16px; padding:28px 22px; width:min(380px,100%); text-align:center; color:var(--ink);">
+    <div style="font-size:12px; letter-spacing:.08em; color:var(--ink-soft); text-transform:uppercase;">LH Bank · i-Sprint SSO</div>
+    <div style="font-size:20px; font-weight:700; margin:6px 0 4px;">USO Deployment Tracker</div>
+    <div id="authMsg" style="font-size:14px; color:var(--ink-soft); margin:10px 0 18px; line-height:1.5;">กำลังตรวจสอบการเข้าสู่ระบบ…</div>
+    <button id="authLoginBtn" type="button" style="display:none; width:100%; padding:12px; border:0; border-radius:10px; background:var(--navy); color:#fff; font-size:15px; font-family:inherit; cursor:pointer;">เข้าสู่ระบบด้วย Google</button>
+    <button id="authOtherBtn" type="button" style="display:none; width:100%; margin-top:10px; padding:11px; border:1.5px solid var(--line); border-radius:10px; background:#fff; color:var(--ink); font-size:14px; font-family:inherit; cursor:pointer;">ออกจากระบบ / ใช้บัญชีอื่น</button>
+  </div>
+</div>
 <div class="app">
 
   <div class="badge">
@@ -220,6 +229,7 @@
     <div class="badge-title">USO Deployment Tracker</div>
     <div class="badge-sub">Uninstall NetIQ → Install USO Client → Migrate apps</div>
     <div style="font-size:11px; color:rgba(255,255,255,.55); margin-top:3px;">USO Client 5.6.2.0039-GA-E37</div>
+    <div style="font-size:11px; color:rgba(255,255,255,.7); margin-top:6px;">เข้าสู่ระบบ: <span id="authWho"></span> · <a href="#" id="authLogout" style="color:#fff;">ออกจากระบบ</a></div>
     <div class="badge-stats">
       <div class="stat-chip"><div class="n" id="statTotal">–</div><div class="l">เครื่องทั้งหมด</div></div>
       <div class="stat-chip"><div class="n" id="statDone">–</div><div class="l">ติดตั้งเสร็จ</div></div>
@@ -490,6 +500,9 @@ import {
   collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, onSnapshot,
   query, where, orderBy, limit, increment
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import {
+  getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signInWithRedirect, signOut
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyDlMNQ9HjPdvBzbNKnZujEYh8tpIXfSOUA",
@@ -824,13 +837,13 @@ function watch(name, normaliser, assign){
     },
     err => {
       ready[name] = true;
+      if(err.code === 'permission-denied'){ denyAccess(auth.currentUser); return; }
       const box = `<div class="err-box"><strong>เชื่อมต่อ Firestore ไม่สำเร็จ (${esc(name)})</strong>${esc(err.message)}<br><br>ตรวจสอบ Firestore Security Rules ว่าอนุญาตให้อ่าน/เขียนหรือยัง</div>`;
       if(name === 'machines') $('machinesWrap').innerHTML = box;
       if(name === 'checkins') $('checkinLogWrap').innerHTML = box;
       toast('เชื่อมต่อ Firestore ไม่สำเร็จ');
     });
 }
-watch('machines', normMachine, v => machines = v);
 
 /* Only the newest check-ins are fetched; the full history is rarely needed
    on site and pulling thousands of rows would burn the daily read budget. */
@@ -882,13 +895,76 @@ async function loadAllLogons(){
   return snap.size;
 }
 
-watch('checkins', normCheckin, v => checkins = v);
+/* ---------------- sign-in gate ----------------
+   Nothing is read from Firestore until someone signs in with Google. The
+   Firestore Security Rules decide which accounts may read and write; when the
+   rules refuse an account, the gate comes back with a "no permission" message. */
+const auth = getAuth(app);
+const provider = new GoogleAuthProvider();
+provider.setCustomParameters({ prompt: 'select_account' });
+let dataStarted = false;
 
-setTimeout(() => {
-  if(!ready.machines){
-    $('machinesWrap').innerHTML = '<div class="err-box"><strong>เชื่อมต่อนานผิดปกติ</strong>ยังไม่ได้รับข้อมูลจาก Firestore — ตรวจสอบอินเทอร์เน็ต หรือ Firestore Security Rules</div>';
+function showGate(msg, canLogin, canSwitch){
+  $('authGate').style.display = 'flex';
+  $('authMsg').innerHTML = msg;
+  $('authLoginBtn').style.display = canLogin ? 'block' : 'none';
+  $('authOtherBtn').style.display = canSwitch ? 'block' : 'none';
+}
+function hideGate(){ $('authGate').style.display = 'none'; }
+
+function denyAccess(user){
+  machines = []; checkins = [];
+  showGate('บัญชี <b>' + esc(user?.email || '') + '</b> ไม่มีสิทธิ์ใช้งานระบบนี้<br>กรุณาติดต่อผู้ดูแลระบบ', false, true);
+}
+
+function startData(){
+  if(dataStarted) return;
+  dataStarted = true;
+  watch('machines', normMachine, v => machines = v);
+  watch('checkins', normCheckin, v => checkins = v);
+  setTimeout(() => {
+    if(!ready.machines){
+      $('machinesWrap').innerHTML = '<div class="err-box"><strong>เชื่อมต่อนานผิดปกติ</strong>ยังไม่ได้รับข้อมูลจาก Firestore — ตรวจสอบอินเทอร์เน็ต หรือ Firestore Security Rules</div>';
+    }
+  }, 12000);
+}
+
+$('authLoginBtn').addEventListener('click', async () => {
+  $('authMsg').textContent = 'กำลังเปิดหน้าต่างเข้าสู่ระบบ…';
+  try{
+    await signInWithPopup(auth, provider);
+  }catch(e){
+    if(e.code === 'auth/popup-blocked' || e.code === 'auth/operation-not-supported-in-this-environment'){
+      await signInWithRedirect(auth, provider);
+    }else if(e.code === 'auth/popup-closed-by-user' || e.code === 'auth/cancelled-popup-request'){
+      showGate('ยังไม่ได้เข้าสู่ระบบ', true, false);
+    }else{
+      showGate('เข้าสู่ระบบไม่สำเร็จ: ' + esc(e.message), true, false);
+    }
   }
-}, 12000);
+});
+$('authLogout').addEventListener('click', async ev => {
+  ev.preventDefault();
+  if(!confirm('ออกจากระบบ?')) return;
+  await signOut(auth);
+  location.reload();
+});
+$('authOtherBtn').addEventListener('click', async () => {
+  await signOut(auth);
+  location.reload();
+});
+
+onAuthStateChanged(auth, user => {
+  if(!user){
+    if(dataStarted){ location.reload(); return; }
+    showGate('กรุณาเข้าสู่ระบบด้วยบัญชี Google ที่ได้รับสิทธิ์', true, false);
+    return;
+  }
+  hideGate();
+  const who = $('authWho');
+  if(who) who.textContent = user.email || '';
+  startData();
+});
 
 function renderAll(){
   try{ refreshPlanComputers(); }catch(e){}
